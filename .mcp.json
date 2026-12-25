@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "owon-hds": {
+      "command": "nix-shell",
+      "args": ["shell.nix", "--run", "exec python3 mcp_server.py"]
+    }
+  }
+}
