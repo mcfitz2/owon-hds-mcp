@@ -1,7 +1,7 @@
 # OWON HDS200 MCP server and tooling
 
 Lets you, and AI agents over [MCP](https://modelcontextprotocol.io), drive an OWON HDS200-series handheld oscilloscope, multimeter and signal generator over USB.
-Tested on an **HDS242S, firmware V11.1.1**, on Linux.
+Tested on an **HDS242S, firmware V11.1.1**, on Linux. macOS uses direct USB access (see below), not yet tested with the scope.
 
 ![All 12 built-in generator waveforms, captured over USB](docs/waveform_gallery.png)
 
@@ -14,7 +14,9 @@ Tested on an **HDS242S, firmware V11.1.1**, on Linux.
 - **Safety guard:** refuses SCPI commands known to crash or re-flash the firmware.
 
 ## Install
-The scope's System > USB setting must be **HID**. Your user needs access to `/dev/ttyUSB*`, which usually means the `dialout` group.
+The scope's System > USB setting must be **HID**.
+- **Linux:** your user needs access to `/dev/ttyUSB*`, which usually means the `dialout` group.
+- **macOS:** nothing to set up. macOS has no driver for the scope, so it is driven directly over USB through libusb (`pyusb`). Without Nix, install libusb first (`brew install libusb`).
 
 With Nix:
 ```
@@ -32,7 +34,9 @@ claude mcp add owon-hds -- /path/to/python3 /path/to/owon-hds-mcp/mcp_server.py
 ```
 
 ## How the USB link works
-- The scope enumerates as `5345:1234`. Linux binds it to **`/dev/ttyUSB0`** (any baud rate works), so you need membership in `dialout`, not root. The scope's System > USB setting must be **HID**, not MSC.
+- The scope enumerates as `5345:1234`, with one bulk IN and one bulk OUT endpoint. The scope's System > USB setting must be **HID**, not MSC.
+- Linux binds it to **`/dev/ttyUSB0`** (the kernel's `usb-serial-simple` driver; any baud rate works), so you need membership in `dialout`, not root.
+- macOS has no driver for it, so no serial device appears. `hds.UsbLink` reads and writes the bulk endpoints through libusb instead. The same fallback applies on Linux when there is no ttyUSB device.
 - It speaks SCPI as plain text:
   - Send one command per write, with at least 10 ms between commands.
   - Text replies end in `\n`.
@@ -76,7 +80,9 @@ python3 hdsctl.py scpi ':HORizontal:SCALe?'
 - `generator_state`, `generator_configure` (lists any value the generator did not accept under `warnings`)
 - `scpi`: raw commands, through the safety guard
 
-Set `HDS_PORT` to override port auto-detection.
+Set `HDS_PORT` to override port auto-detection: a serial device, or `usb` for direct USB access. By default the server looks for a ttyUSB device first and falls back to direct USB access. `hdsctl --port` takes the same values.
+
+`python3 -m unittest test_usblink` tests the USB transport's buffering without a scope.
 
 ### Bode sweep wiring
 - **One channel:** generator → circuit under test → CH1. Gain is relative to the set amplitude, and there is no phase.

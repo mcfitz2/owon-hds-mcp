@@ -1,7 +1,10 @@
 """Driver for the OWON HDS200-series handheld scope/DMM/AWG (tested: HDS242S, fw V11.1.1).
 
-Transport: the scope enumerates as USB 5345:1234 and Linux binds it to a ttyUSB
-serial device, so SCPI is plain write/read on /dev/ttyUSB*. Baud is ignored.
+Transport: the scope enumerates as USB 5345:1234 with one bulk IN and one bulk OUT
+endpoint, and SCPI is plain write/read on them. Linux binds it to a ttyUSB serial
+device (usb-serial-simple), so there it is /dev/ttyUSB*; baud is ignored. macOS
+has no driver for it, so there the endpoints are used directly through libusb
+(pyusb, `UsbLink`). Without a ttyUSB device the same happens on Linux.
 
 Protocol quirks (see README.md for sources):
   * one command per write, >=10 ms between commands, no error reporting
@@ -110,6 +113,113 @@ class Capture:
     traces: dict[str, Trace]
 
 
+# ------------------------------------------------------------- transport ----
+VID, PID = 0x5345, 0x1234
+
+
+class UsbLink:
+    """The scope's bulk endpoints through libusb, with the subset of the
+    serial.Serial interface that HDS uses: write, read, flush,
+    reset_input_buffer, close, port.
+
+    A bulk read returns at most one transfer, which can be longer than asked
+    for, so the rest is kept for the next read() (serial.Serial's own buffer
+    does this on Linux)."""
+
+    CHUNK = 16384           # bytes per bulk read; a multiple of any max packet size
+    DRAIN_MS = 5            # reset_input_buffer: wait this long for stale data
+    DRAIN_MAX = 64          # ... at most this many transfers
+
+    def __init__(self, ep_in, ep_out, timeout: float = 0.05, port: str = "usb",
+                 dispose=None, timeout_error: type[Exception] | None = None):
+        self.ep_in = ep_in
+        self.ep_out = ep_out
+        self.port = port
+        self._ms = max(1, int(timeout * 1000))
+        self._buf = bytearray()
+        self._dispose = dispose
+        if timeout_error is None:
+            import usb.core
+            timeout_error = usb.core.USBTimeoutError
+        self._timeout_error = timeout_error
+
+    @classmethod
+    def open(cls, timeout: float = 0.05) -> "UsbLink":
+        try:
+            import usb.core
+            import usb.util
+        except ImportError as e:
+            raise RuntimeError("OWON HDS scope not found as a serial device, and pyusb "
+                               "(for direct USB access) is not installed") from e
+        dev = usb.core.find(idVendor=VID, idProduct=PID)
+        if dev is None:
+            raise RuntimeError("OWON HDS scope (USB 5345:1234) not found; "
+                               "is it plugged in and set to USB=HID?")
+        try:
+            if dev.is_kernel_driver_active(0):      # Linux: usb-serial-simple
+                dev.detach_kernel_driver(0)
+        except (NotImplementedError, usb.core.USBError):
+            pass                                    # macOS and Windows: no kernel driver
+        try:
+            cfg = dev.get_active_configuration()
+        except usb.core.USBError:
+            cfg = None
+        if cfg is None:
+            dev.set_configuration()
+            cfg = dev.get_active_configuration()
+        intf = cfg[(0, 0)]
+        usb.util.claim_interface(dev, intf.bInterfaceNumber)
+
+        def bulk(direction):
+            return usb.util.find_descriptor(
+                intf, custom_match=lambda e:
+                usb.util.endpoint_direction(e.bEndpointAddress) == direction
+                and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK)
+
+        ep_in, ep_out = bulk(usb.util.ENDPOINT_IN), bulk(usb.util.ENDPOINT_OUT)
+        if ep_in is None or ep_out is None:
+            usb.util.dispose_resources(dev)
+            raise RuntimeError("OWON HDS scope: no bulk IN/OUT endpoint on interface 0")
+        return cls(ep_in, ep_out, timeout,
+                   port=f"usb:{dev.bus}:{dev.address}",
+                   dispose=lambda: usb.util.dispose_resources(dev),
+                   timeout_error=usb.core.USBTimeoutError)
+
+    def _fill(self, ms: int) -> bool:
+        try:
+            data = self.ep_in.read(self.CHUNK, timeout=ms)
+        except self._timeout_error:
+            return False
+        self._buf += bytes(data)
+        return len(data) > 0
+
+    def read(self, n: int) -> bytes:
+        """Up to n bytes; b"" when nothing arrives within the timeout."""
+        if not self._buf:
+            self._fill(self._ms)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def write(self, data: bytes) -> int:
+        return self.ep_out.write(data, timeout=1000)
+
+    def flush(self) -> None:
+        pass                                        # bulk writes are synchronous
+
+    def reset_input_buffer(self) -> None:
+        self._buf.clear()
+        for _ in range(self.DRAIN_MAX):
+            if not self._fill(self.DRAIN_MS):
+                break
+            self._buf.clear()
+
+    def close(self) -> None:
+        if self._dispose:
+            self._dispose()
+            self._dispose = None
+
+
 # ---------------------------------------------------------------- driver ----
 class HDS:
     MIN_GAP = 0.02          # s between commands (HDS-Studio uses 20 ms)
@@ -117,15 +227,29 @@ class HDS:
     H_DIVS = 12
 
     def __init__(self, port: str | None = None, timeout: float = 1.5):
-        self.port = port or self.find_port()
-        self.ser = serial.Serial(self.port, 115200, timeout=0.05)
+        """port: a serial device, "usb" for direct USB access, or None to look
+        for a ttyUSB device first and fall back to direct USB access."""
+        self.ser = self.open_link(port)
+        self.port = self.ser.port
         self.timeout = timeout
         self._last = 0.0
         self._changed = 0.0     # time of the last setting change (any write)
         self._lock = threading.RLock()
 
     @staticmethod
+    def open_link(port: str | None):
+        if port == "usb":
+            return UsbLink.open()
+        if port:
+            return serial.Serial(port, 115200, timeout=0.05)
+        try:
+            return serial.Serial(HDS.find_port(), 115200, timeout=0.05)
+        except RuntimeError:
+            return UsbLink.open()
+
+    @staticmethod
     def find_port() -> str:
+        """The scope's ttyUSB device (Linux); RuntimeError when there is none."""
         for dev in sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*")):
             name = dev.rsplit("/", 1)[1]
             try:
